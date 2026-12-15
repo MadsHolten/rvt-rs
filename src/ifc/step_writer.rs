@@ -1195,6 +1195,46 @@ impl StepWriter<'_> {
         );
     }
 
+    /// A wall's `Axis` representation (IFC4 `Axis` / `Curve2D`): a line
+    /// through the middle of its rectangular profile, along its longer
+    /// side, in the wall's own frame. Revit's location line is the
+    /// profile's local X when the wall's frame is known; a wall read from
+    /// its record's bounding box can lie along local Y, so the longer
+    /// side decides. `None` for a non-rectangular profile.
+    fn emit_wall_axis(&mut self, ex: &Extrusion, geom_ctx: usize) -> Option<usize> {
+        use super::entities::ProfileDef;
+
+        let (w_ft, d_ft) = match ex.profile_override {
+            None => (ex.width_feet, ex.depth_feet),
+            Some(ProfileDef::Rectangle {
+                width_feet,
+                depth_feet,
+            }) => (width_feet, depth_feet),
+            Some(_) => return None,
+        };
+        let half = w_ft.max(d_ft) * 0.3048 / 2.0;
+        if half <= 0.0 {
+            return None;
+        }
+        let (a, b) = if w_ft >= d_ft {
+            ((-half, 0.0), (half, 0.0))
+        } else {
+            ((0.0, -half), (0.0, half))
+        };
+        let start = self.id();
+        self.emit_entity(start, format!("IFCCARTESIANPOINT(({:.6},{:.6}))", a.0, a.1));
+        let end = self.id();
+        self.emit_entity(end, format!("IFCCARTESIANPOINT(({:.6},{:.6}))", b.0, b.1));
+        let line = self.id();
+        self.emit_entity(line, format!("IFCPOLYLINE((#{start},#{end}))"));
+        let rep = self.id();
+        self.emit_entity(
+            rep,
+            format!("IFCSHAPEREPRESENTATION(#{geom_ctx},'Axis','Curve2D',(#{line}))"),
+        );
+        Some(rep)
+    }
+
     /// Emit one `IfcProfileDef` subclass from an [`Extrusion`],
     /// dispatching on [`Extrusion::profile_override`]. Returns the
     /// entity ID of the emitted profile so the caller can wire it
@@ -3363,10 +3403,21 @@ impl StepWriter<'_> {
                             items.join(",")
                         ),
                     );
+                    // A wall also gets its `Axis`: consumers that lay walls
+                    // out from their location lines (joins, outlines, room
+                    // bounds) read it rather than guess it from the body.
+                    let axis_rep = ifc_type
+                        .eq_ignore_ascii_case("IFCWALL")
+                        .then(|| self.emit_wall_axis(ex, geom_ctx))
+                        .flatten();
+                    let reps = match axis_rep {
+                        Some(axis_id) => format!("#{rep_id},#{axis_id}"),
+                        None => format!("#{rep_id}"),
+                    };
                     let prod_shape_id = self.id();
                     self.emit_entity(
                         prod_shape_id,
-                        format!("IFCPRODUCTDEFINITIONSHAPE($,$,(#{rep_id}))"),
+                        format!("IFCPRODUCTDEFINITIONSHAPE($,$,({reps}))"),
                     );
                     Some(prod_shape_id)
                 } else {
